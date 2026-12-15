@@ -1,0 +1,373 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+\sisetup{detect-all}
+\newcommand{\dd}{\mathrm{d}}
+
+\title{Process-to-photon co-design of optical coatings with a calibrated growth digital twin and one-step generative models}
+\author{[Author names and affiliations to be added]\\[2pt]\small Corresponding author: [to be added]}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Machine-learning inverse design of optical multilayers now proposes layer materials and thicknesses in milliseconds, but nearly all such models assume ideal layers: fully dense, with fixed optical constants and flat interfaces. Real coatings are made by a deposition process that sets each layer's packing density and roughness, so an ideal design and the coating a chamber produces can differ substantially. We present a purely computational framework that couples the deposition process to the optical response and designs both together. A three-dimensional kinetic Monte Carlo (KMC) model of growth with transient mobility, thermally activated diffusion and ion assistance is calibrated on published packing densities of electron-beam SiO$_2$ (0.918 at \SI{50}{\celsius} and 0.983 at \SI{250}{\celsius}, against 0.88--0.95 and 0.98--0.99 reported). Without further tuning, the model reaches full density at about \SI{60}{eV} of ion energy per deposited atom, within the 10--100\,eV range reported for SiO$_2$. A differentiable optics module (Bruggeman effective medium, transfer matrices with N\'evot--Croce factors, linear-growth interface spectra and first-order multilayer scattering) passes eleven analytic and cross-code checks. Gaussian-process surrogates trained on 130 KMC runs per material predict held-out densities with an RMS error of 0.016--0.018, and split-conformal calibration restores nominal coverage of their error bars. Global sensitivity analysis shows that, between 27 and \SI{200}{\celsius}, vapour incidence angle and ion dose govern density, while substrate temperature does not. Against independent oblique-angle measurements, the model reproduces high-vacuum SiO$_2$ at \SI{85}{\degree} and, with a gas-scattering fraction predicted from chamber pressure, the angular trend of a low-vacuum study (RMS error 0.07 in relative density), but it underestimates absolute density when most vapour is scattered. Co-designing the layer stack and the recipe of every layer reduces the in-band spectral error of a broadband antireflection coating, a long-pass dichroic filter and a laser mirror by factors of 4.3--6.4 relative to ideal-layer designs built by plain evaporation. Against the stronger baseline a practising designer would use, thicknesses optimised for the film indices of the best fixed recipe, the gain over five independent seeds is 1.7--2.4-fold, and 1.3--1.5-fold when the measured, weaker angular dependence replaces the model. If water fills the voids, dry-optimised co-designs lose their advantage; humidity-robust co-design keeps a 1.7-fold gain for the antireflection coating and 1.2-fold for the mirror, but none for the dichroic filter. A conditional MeanFlow generator proposes 1024 complete stack-plus-recipe designs in 0.05\,s; after 60 guided gradient steps it is the most accurate and most consistent method for the mirror, but remains less accurate for the two broadband tasks. Direct KMC re-evaluation of final designs changed errors by at most 19\%. We state the model's limitations explicitly, including the coarse-grained lattice, the uncalibrated HfO$_2$ kinetics and the absence of our own experiments.
+\end{abstract}
+
+\section{Introduction}
+Optical interference coatings are designed by choosing layer materials and thicknesses for a target spectral response \cite{Macleod2018}. Over the past five years, deep generative models have turned this inverse problem into a fast forward pass: transformer, diffusion and flow-matching models now propose multilayer designs for arbitrary target spectra \cite{Ma2024OptoGPT,Schaible2026OptoLlama,Wang2026PRISM,IrisFlow2026,Ma2024Review}. These models share one assumption: every layer is an ideal slab with tabulated, fixed optical constants and flat interfaces.
+
+That assumption hides the deposition process. In evaporated and ion-assisted films, the packing density depends on substrate temperature, vapour incidence angle and the energy delivered by ions \cite{Movchan1969,Muller1985,Glocker1995}. Packing density sets the refractive index through effective-medium mixing with voids, and growth kinetics set the interface roughness that causes scatter loss \cite{Stearns1998,Spiller1993,Amra1994}. A design optimised for dense layers can therefore move or lose its stop band when built, a gap usually closed by trial depositions and empirical index corrections.
+
+Process and optics have each been modelled in depth, but separately. Kinetic Monte Carlo and molecular-dynamics simulations relate deposition conditions to microstructure \cite{Muller1985,Muller1987,Lefevre2001,Kimari2026}, and machine-learning surrogates are starting to accelerate them \cite{Kimari2026,RLKMC2026}. Physics-guided generative design has been shown for photonic devices with fabrication constraints \cite{Seo2026Adjoint}. We are not aware of a framework that propagates deposition-process variables through a growth model into the optical response of a multilayer and uses the result to design the stack and the recipe of each layer together.
+
+This work builds such a framework and tests it, entirely computationally, at low cost (two CPU cores). Its contributions are:
+\begin{enumerate}
+\item a differentiable process-to-photon chain whose growth module is calibrated on published SiO$_2$ data and whose optics module is verified against analytic limits and an independent code;
+\item a Gaussian-process digital twin of the process, with active learning, split-conformal error bars and a global sensitivity analysis of what controls film density and optical behaviour;
+\item a quantitative measure of the gap between ideal-layer designs and the coatings a process would actually produce, and a demonstration that co-designing stack and recipe closes most of it;
+\item a conditional one-step generator (MeanFlow \cite{Geng2025MeanFlow}) that proposes stack-plus-recipe designs, evaluated honestly against optimisation baselines and checked by direct KMC.
+\end{enumerate}
+Figure~\ref{fig:pipeline} summarises the framework.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig1_pipeline.png}
+\caption{Framework. Physics modules (blue): KMC growth (M1) and optics (M2). AI modules (violet): a Gaussian-process twin of the process (M3), a conditional MeanFlow generator (M4) and gradient guidance through the differentiable chain (M5). Final designs are re-checked with KMC.}
+\label{fig:pipeline}
+\end{figure}
+
+\section{Methods}
+\subsection{Kinetic Monte Carlo growth model (M1)}
+Films grow on a simple-cubic lattice, periodic in $x$ and $y$, on a flat, immobile substrate. Each site holds one formula unit, so the lattice constant is $a=(M/\rho_{\mathrm{b}}N_{\mathrm{A}})^{1/3}$: \SI{0.357}{nm} for SiO$_2$ ($M=60.08$\,g\,mol$^{-1}$, $\rho_{\mathrm b}=2.20$\,g\,cm$^{-3}$) and \SI{0.331}{nm} for HfO$_2$ ($M=210.49$, $\rho_{\mathrm b}=9.68$). The code is written in C and uses rejection-free (n-fold way) KMC \cite{Bortz1975} with physical time.
+
+\paragraph{Arrival and transient mobility.} Atoms arrive at rate $F$ per site (1\,ML\,s$^{-1}$, about \SI{0.36}{nm\per\second} for SiO$_2$) on straight, collision-free paths at polar angle $\theta$; the azimuth is either random (rotating substrate) or fixed. An atom stops at the first empty cell that touches an occupied nearest neighbour, which produces shadowing. It then dissipates its condensation energy in up to $n_{\mathrm{tr}}=5$ downhill steps, each to the reachable empty, supported cell that most increases its coordination. The reachable set contains nearest neighbours and, with probability $p_{\mathrm{ext}}$, next-nearest diagonal cells that do not climb. This follows the relaxation picture of M\"uller \cite{Muller1985}.
+
+\paragraph{Vapour collimation.} In a chamber at background pressure $p$, a fraction $f=1-\exp(-D/\lambda)$ of vapour molecules is scattered by the gas on the way from source to substrate, where $D$ is the throw distance and $\lambda=k_{\mathrm B}T/(\sqrt2\pi d_m^2p)$ the mean free path ($d_m=0.36$\,nm). As an option used only for the comparison with experiment (Section~\ref{sec:valid}), this fraction arrives with a cosine (isotropic-gas) angular distribution instead of along the nominal direction. All twin and design calculations assume collimated vapour ($f=0$), i.e.\ a high-vacuum chamber.
+
+\paragraph{Thermal diffusion.} An atom with $n$ occupied nearest neighbours hops with rate
+\begin{equation}
+k_n=\nu_0\exp\!\left[-\frac{E_0+nE_{\mathrm b}}{k_{\mathrm B}T}\right],\qquad \nu_0=10^{13}\,\mathrm{s^{-1}},
+\label{eq:rate}
+\end{equation}
+to a random nearest-neighbour cell that is empty and remains supported. Atoms with $n\ge5$ are treated as immobile; at the temperatures used, their rates are at least $\exp(-E_{\mathrm b}/k_{\mathrm B}T)$ smaller than those of $n=4$ atoms. Time advances by $\Delta t=-\ln u/R_{\mathrm{tot}}$, with $u$ uniform on $(0,1]$ and $R_{\mathrm{tot}}$ the sum of all deposition, ion and hop rates.
+
+\paragraph{Ion assistance.} Ions arrive at rate $\phi_i/\phi_n\cdot F$ per site with energy $E_i$, travel ballistically and hit the first occupied cell. Sputtering removes the lowest-coordinated surface atoms near the impact, with a Bohdansky-type yield \cite{Bohdansky1984}
+\begin{equation}
+Y(E_i,\theta_i)=Q\left[1-\left(\frac{E_{\mathrm{th}}}{E_i}\right)^{2/3}\right]\left(1-\frac{E_{\mathrm{th}}}{E_i}\right)^{2}\cos^{-f}\theta_i ,
+\label{eq:yield}
+\end{equation}
+where $Q=0.05$, $E_{\mathrm{th}}=\SI{30}{eV}$ and $f=1.5$. The number of displacements follows the Kinchin--Pease form \cite{Kinchin1955}: $N_d=0.8E_i/(2E_d)$ for $E_i>2E_d$, $N_d=1$ for $E_d<E_i\le 2E_d$, with $E_d=\SI{25}{eV}$. Each displaced atom lies on the ion path within the projected range $R_p=R_{p,100}(E_i/100\,\mathrm{eV})^{2/3}$, with $R_{p,100}=2a$. It is knocked forward into the best-coordinated empty, supported cell within $1.5a$ of the path that is not above it. This void filling is the ion-peening densification mechanism \cite{Muller1987,Lefevre2001}. We report ion dose as energy per deposited atom, $E_p=E_i\phi_i/\phi_n$ \cite{Lefevre2001}.
+
+\paragraph{Observables.} The surface height map gives the rms roughness and the two-dimensional power spectral density (PSD), normalised so that $\sigma^2=\int \mathrm{PSD}\,\dd^2f$. Packing density $\rho$ is measured in a 30-layer slab directly below the rough surface zone (below $\bar h-3\sigma$) and averaged over the steady-state window of 60--120 deposited monolayers (ML). Densities measured over the whole film are biased upward by the flat substrate (Fig.~\ref{fig:kmc}f).
+
+\subsection{Calibration and validation of the growth model}
+Free parameters were fixed in two steps. First, with $E_{\mathrm b}=0.30$\,eV and $n_{\mathrm{tr}}=5$, $p_{\mathrm{ext}}=1$ was chosen to match the packing density of electron-beam SiO$_2$ at \SI{50}{\celsius}, reported as 0.88--0.95 \cite{Glocker1995}. Second, $E_0=0.40$\,eV was chosen to match the 0.98--0.99 reported at \SI{250}{\celsius} \cite{Glocker1995}. The ion parameters were not tuned. Instead, the ion energy per atom at which the model reaches $\rho\ge0.98$ was compared with the critical range of 10--100\,eV reported for SiO$_2$ \cite{Lefevre2001}. For HfO$_2$ we found no comparable temperature-resolved density data. Its activation energies were therefore scaled by the ratio of melting points, $T_m(\mathrm{HfO_2})/T_m(\mathrm{SiO_2})=3031/1986$, following structure-zone scaling with $T/T_m$ \cite{Movchan1969}. The HfO$_2$ model is consequently provisional.
+
+The implementation was tested against two exact or well-established statistical results:
+\begin{itemize}
+\item In random deposition, column heights are Poisson distributed, so $\sigma^2=\langle h\rangle$.
+\item In submonolayer growth with irreversible aggregation, the island density scales as $N\propto(D/F)^{-\chi}$ with $\chi\to1/3$ \cite{Venables1984,Amar1995}.
+\end{itemize}
+
+\subsection{Microstructure to optics (M2)}
+\paragraph{Effective index.} A layer of packing density $\rho$ is a two-phase Bruggeman medium of dense material ($\varepsilon_m$) and voids ($\varepsilon_v=1$) \cite{Bruggeman1935}:
+\begin{equation}
+\rho\,\frac{\varepsilon_m-\varepsilon}{\varepsilon_m+2\varepsilon}+(1-\rho)\,\frac{\varepsilon_v-\varepsilon}{\varepsilon_v+2\varepsilon}=0 .
+\label{eq:bruggeman}
+\end{equation}
+The physical root ($\mathrm{Re}\,\varepsilon>0$, $\mathrm{Im}\,\varepsilon\ge0$) is taken. Dense-material constants are measured film data from the refractiveindex.info database \cite{Polyanskiy2024}: fused silica \cite{Malitson1965} and a room-temperature electron-beam HfO$_2$ film \cite{Franta2015}.
+
+\paragraph{Specular response.} Reflectance, transmittance and absorptance follow from the transfer-matrix method for absorbing stacks, for both polarisations and any angle \cite{Macleod2018,Byrnes2016}. Each interface between media $j$ and $k$ is represented by the general $2\times2$ matrix
+\begin{equation}
+\mathbf{M}_{jk}=\frac{1}{t_{jk}}\begin{pmatrix}1 & -r_{kj}\\ r_{jk} & t_{jk}t_{kj}-r_{jk}r_{kj}\end{pmatrix},
+\end{equation}
+so that the N\'evot--Croce factors $r\to r\,e^{-2k_{z,j}k_{z,k}\sigma^2}$ and $t\to t\,e^{(k_{z,j}-k_{z,k})^2\sigma^2/2}$ can be applied \cite{Nevot1980}. The fields at every interface are stored for the scattering calculation.
+
+\paragraph{Interface roughness spectra.} The PSD of every interface in a stack follows from the linear continuum growth model \cite{Spiller1993,Stearns1998}. With spatial frequency $f$ and $q=2\pi f$, layer $m$ of thickness $d_m$ transforms the PSD of the surface beneath it as
+\begin{equation}
+\mathrm{PSD}_m(f)=a_m^2\,\mathrm{PSD}_{m-1}(f)+\Omega_m\,\frac{1-a_m^2}{2\nu_m q^{\,n}},\qquad a_m=\exp\!\left(-\nu_m q^{\,n} d_m\right),
+\label{eq:stearns}
+\end{equation}
+and the cross-spectrum of interfaces $i>k$ is $\mathrm{PSD}_{ik}=\left(\prod_{m=k+1}^{i}a_m\right)\mathrm{PSD}_k$. The parameters $(\nu_m,\Omega_m)$ are obtained for each process by fitting Eq.~(\ref{eq:stearns}) to KMC PSDs at several thicknesses, with $n=3$ fixed to avoid the strong $\nu$--$n$ degeneracy of free fits.
+
+\paragraph{Scattering.} Diffuse scatter is computed to first order in the interface heights (distorted-wave Born approximation with reciprocity):
+\begin{equation}
+\mathrm{BRDF}(\theta_i,\theta_s,\phi_s)=\frac{\pi^2}{\lambda^4\cos\theta_i\cos\theta_s}\sum_{j,k}F_jF_k^{*}\,\mathrm{PSD}_{jk}(\mathbf f),\qquad F_j=(\varepsilon_{j+1}-\varepsilon_j)\,E_{\mathrm{in}}(z_j)\,E_{\mathrm{rev}}(z_j),
+\label{eq:brdf}
+\end{equation}
+where $E_{\mathrm{in}}$ is the tangential field at interface $j$ for the incident wave, and $E_{\mathrm{rev}}$ is the field there for a unit wave arriving from the scattering direction. For a single interface, Eq.~(\ref{eq:brdf}) reduces exactly to the Rayleigh--Rice result $16\pi^2\lambda^{-4}\cos\theta_i\cos\theta_s\,Q_{ss}\,\mathrm{PSD}$ in the plane of incidence. We use s-polarised fields, which is exact to first order for s$\to$s scattering in the plane of incidence and is the usual scalar approximation elsewhere \cite{Amra1994}. Total integrated scatter, $\mathrm{TIS}=\int\mathrm{BRDF}\cos\theta_s\,\dd\Omega$, is obtained by Gauss--Legendre quadrature. All optics code is written in JAX in double precision and is differentiable.
+
+\subsection{Process digital twin (M3)}
+Process vectors $\mathbf p=(T,E_i,\phi_i/\phi_n,\theta)$ were sampled in $[300,473]\,\mathrm K\times[100,500]\,\mathrm{eV}\times[0,0.4]\times[0,45^\circ]$: 100 scrambled Sobol points for training and 30 uniform random points held out for testing. Each point was run for both materials ($64^2$ lattice, 90\,ML, one seed). Outputs are $\mathrm{logit}\,\rho$, $\log\Omega$ and $\log\nu$. Each has its own Gaussian process with a Mat\'ern-5/2 kernel with automatic relevance determination (ARD) and a white-noise term, so the KMC run-to-run scatter is learned \cite{Rasmussen2006}.
+
+\paragraph{Active learning.} Pool-based active learning was benchmarked by starting from 8 random runs and adding batches of 4. Batches were chosen either at random or by greedy maximum predictive variance with a distance penalty for diversity. Each strategy was repeated 16 times.
+
+\paragraph{Conformal calibration.} For split-conformal calibration \cite{Vovk2005,Lei2018}, normalised residuals $s_i=|y_i-\mu(\mathbf p_i)|/\sigma(\mathbf p_i)$ on a calibration set give the quantile $q_{1-\alpha}$, taken as the $\lceil(n+1)(1-\alpha)\rceil/n$ empirical quantile. Intervals $\mu\pm q_{1-\alpha}\sigma$ then have marginal coverage of at least $1-\alpha$ under exchangeability. Coverage was measured over 30 random 70/30/30 splits of the 130 runs.
+
+\paragraph{Sensitivity analysis.} First-order and total Sobol indices of twin outputs were estimated with the Saltelli and Jansen estimators \cite{Saltelli2010} ($N=16384$, outputs centred). The estimator was checked on the Ishigami function, giving errors below 0.012.
+
+\subsection{Co-design and generative model (M4, M5)}
+\paragraph{Design space and objective.} A design has $L=13$ layers alternating HfO$_2$/SiO$_2$ (HfO$_2$ on top), on fused silica. Each layer has a thickness $d\in[0,250]$\,nm, which allows layers to vanish, an ion dose $E_p\in[0,120]$\,eV per atom (\SI{300}{eV} ions, ratio $E_p/300$) and a vapour angle $\theta\in[0,45^\circ]$. Substrate temperature is fixed at \SI{50}{\celsius}. A target is a reflectance $R^*(\lambda)$ with a mask $m(\lambda)$ on 64 wavelengths in 400--1100\,nm. Designs minimise
+\begin{equation}
+J=E_{\mathrm{rms}}^2+\beta D,\qquad E_{\mathrm{rms}}=\left[\frac{\sum_\lambda m(\lambda)\,(R(\lambda)-R^*(\lambda))^2}{\sum_\lambda m(\lambda)}\right]^{1/2},\qquad D=\frac{1}{1000}\sum_i E_{p,i}\,d_i ,
+\end{equation}
+with $\beta=10^{-7}$, so ion use breaks ties without dominating. $R(\lambda)$ is computed through the twin's posterior-mean density, Eq.~(\ref{eq:bruggeman}) and the transfer matrix. The Gaussian-process mean was re-implemented in JAX; it agrees with the reference implementation to $10^{-12}$.
+
+\paragraph{Baselines.} Three baselines are compared:
+\begin{enumerate}
+\item \emph{Ideal-layer design}: thicknesses are optimised for dense layers ($\rho=1$; 64 starts $\times$ 300 Adam steps), then built either by plain e-beam ($E_p=0$, $\theta=0$) or with full ion assistance ($E_p=120$\,eV).
+\item \emph{Process-aware fixed recipe}: thicknesses are optimised with the twin densities that one fixed recipe produces in every layer (e-beam; IAD at 60\,eV; IAD at 120\,eV), as a designer using measured film indices would do; the best of the three is reported.
+\item \emph{Gradient co-design}: all 39 variables are optimised through the chain with the same budget.
+\item \emph{Flow matching}: the generator below is integrated with 20 Euler steps \cite{Lipman2023}.
+\end{enumerate}
+
+\paragraph{MeanFlow generator.} Designs are normalised to $\mathbf x\in[-1,1]^{39}$ and conditioned on $\mathbf c=[R^*\odot m,\,m]$. With $\mathbf z_t=(1-t)\mathbf x+t\boldsymbol\epsilon$ and $\mathbf v=\boldsymbol\epsilon-\mathbf x$, a network $\mathbf u_\theta(\mathbf z_t,r,t,\mathbf c)$ learns the average velocity over $[r,t]$. It is trained with the MeanFlow identity \cite{Geng2025MeanFlow}
+\begin{equation}
+\mathbf u=\mathbf v-(t-r)\left(\mathbf v\cdot\nabla_{\mathbf z}\mathbf u+\partial_t\mathbf u\right),
+\end{equation}
+which requires one Jacobian--vector product, a stop-gradient on the target and adaptive loss weighting. Sampling is one network call: $\mathbf x=\boldsymbol\epsilon-\mathbf u_\theta(\boldsymbol\epsilon,0,1,\mathbf c)$. The network is a 4-block residual MLP of width 512 with sinusoidal embeddings of $t$ and $t-r$; 75\% of training pairs use $r=t$. A first model trained on 120\,000 random designs and their spectra did not learn: its samples matched their condition spectra worse than random pairs did (median RMS error 0.27 vs 0.25). We therefore trained on an \emph{amortised} set instead: 6000 random targets (antireflection bands, high-reflection bands and edge filters, with masks), each optimised from two starts, giving pairs of target and near-optimal design (median error 0.048). Training ran for 10\,000 steps (batch 512) on CPU.
+
+\paragraph{Guidance and robust selection.} From 1024 one-step samples, the 32 best are refined by 60 Adam steps on $J$ through the differentiable chain. In the conformal-robust variant, the objective averages $E_{\mathrm{rms}}^2$ over 8 random latent density offsets per layer, drawn uniformly within $\pm q_{0.9}\sigma$ of the twin. Here $q_{0.9}$ is the conformal quantile from the held-out set: 1.00 for SiO$_2$ and 4.85 for HfO$_2$, the latter showing that the raw HfO$_2$ variances are too small. The reported robust error is the 90th percentile of $E_{\mathrm{rms}}$ over 128 such draws.
+
+\paragraph{Independent check.} For every final design, each layer's density was recomputed by running the calibrated KMC itself for that layer's recipe (two seeds), and the spectrum was recomputed. This removes the surrogate from the final assessment.
+
+\paragraph{Compute.} All results were obtained on two CPU cores without a GPU. Generating the KMC data for the twin took about 6 minutes, the amortised set 23 minutes and generator training 6 minutes.
+
+\section{Results}
+\subsection{Verification of the physics modules}
+All eleven optics checks passed (Table~\ref{tab:checks}). Agreement with an independent transfer-matrix code \cite{Byrnes2016} was at the level of $10^{-16}$ for absorbing stacks at oblique incidence. The scattering module reproduced the Davies limit $\mathrm{TIS}=R(4\pi\sigma/\lambda)^2$ \cite{Davies1954} for a single interface to 0.05\%. It also reproduced the uniform-displacement limit for a fully replicated multilayer to 0.2\%, which tests the interference of all cross terms in Eq.~(\ref{eq:brdf}). The KMC passed the Poisson test (maximum error 2.4\%) and gave an island-density exponent of 0.298 at coverage 0.1. This is consistent with the effective exponents just below 1/3 expected at low $D/F$ \cite{Amar1995}.
+
+\begin{table}[t]
+\centering\small
+\caption{Verification checks. All passed.}
+\label{tab:checks}
+\begin{tabular}{lll}
+\toprule
+Module & Check & Result\\
+\midrule
+TMM & vs.\ independent code, 20 random absorbing stacks, s/p, oblique & max.\ $|\Delta R|,|\Delta T|\sim10^{-16}$\\
+TMM & energy conservation, lossless & $|1-R-T|<10^{-12}$\\
+TMM & quarter-wave mirror vs.\ analytic peak $R$ & exact to $10^{-12}$\\
+TMM & N\'evot--Croce single interface & exact\\
+EMA & Bruggeman limits and residual & exact\\
+Scatter & single interface vs.\ Davies limit & 0.05\%\\
+Scatter & replicated multilayer vs.\ $R(4\pi\sigma/\lambda)^2$ & 0.2\%\\
+Growth & limits $\Omega d$ (thin) and $\Omega/2\nu q^n$ (thick) & $<10^{-3}$\\
+Autodiff & $\partial R/\partial d$ vs.\ finite difference & $<10^{-8}$\\
+KMC & random deposition, $\sigma^2=\langle h\rangle$ & 2.4\%\\
+KMC & island density exponent $\chi$ & 0.298 (theory $\to1/3$)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Calibrated growth}
+The calibrated SiO$_2$ model gives steady-state densities of 0.918 at \SI{50}{\celsius} and 0.983 at \SI{250}{\celsius} (Fig.~\ref{fig:kmc}g). Densification with ion energy per atom follows 0.922, 0.965, 0.986 and 1.000 at 10, 30, 60 and 100\,eV (Fig.~\ref{fig:kmc}h). Full density is reached between 30 and 60\,eV, inside the reported critical range \cite{Lefevre2001}, although the ion parameters were not adjusted. Cross-sections show the expected microstructures (Fig.~\ref{fig:kmc}a--e): porous at low mobility, dense with heating or ions, and tilted columns under fixed oblique incidence. Over three seeds, density scatter is 0.002--0.02.
+
+Within the full chain, a 31-layer quarter-wave HfO$_2$/SiO$_2$ mirror at 1064\,nm illustrates how the process enters the optics (Supplementary Fig.~S1). Film indices at 1064\,nm range from 1.82/1.35 (HfO$_2$/SiO$_2$, \SI{30}{\degree} vapour) to 2.04/1.44 (ion-assisted). Total integrated scatter is 4.5--5.4\,ppm. It is dominated by replicated substrate roughness (0.2\,nm rms); the films' own contribution varies six-fold, from 0.12\,ppm (ion-assisted) to 0.74\,ppm (oblique).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig2_kmc.png}
+\caption{Calibrated growth model (SiO$_2$). (a--e) Cross-sections after 120\,ML for five processes. (f) Slab density versus thickness; the steady-state window (grey) is used for $\rho$. (g) Calibration targets from the literature (bands) and KMC (dots). (h) Density versus ion energy per deposited atom; the shaded band is the critical range reported for SiO$_2$. The ion model was not tuned to it.}
+\label{fig:kmc}
+\end{figure}
+
+\subsection{Comparison with oblique-angle experiments}\label{sec:valid}
+The co-designs rely on porosity produced by oblique vapour incidence, so the angular response of the model was tested against independent measurements that were not used in calibration (Fig.~\ref{fig:valid}). For collimated vapour the model predicts, for SiO$_2$ at \SI{85}{\degree}, a packing density of $0.163\pm0.002$; high-vacuum oblique-angle SiO$_2$ films have $n=1.05$--1.08 \cite{Xi2007,Xi2006}, equivalent through Eq.~(\ref{eq:bruggeman}) to $\rho=0.12$--0.19. A recent low-vacuum study \cite{Jia2025} ($p<1.5\times10^{-2}$\,Pa, $D=0.8$\,m) found a much weaker angular trend: relative density 0.94 at \SI{45}{\degree} and 0.66 at \SI{85}{\degree}. The collimated model does not reproduce it (RMS error 0.24 in relative density). With the gas-scattered fraction predicted from the reported pressure and distance ($f=0.81$, no fitting), the RMS error falls to 0.07 and the \SI{85}{\degree} value (0.65) agrees. For HfO$_2$ at \SI{80}{\degree} \cite{Tokas2015} ($f=0.47$), the measured relative density of 0.43 lies between the collimated (0.31) and gas-scattered (0.52) predictions.
+
+The comparison also exposes a clear failure. When most of the flux is gas-scattered, the model gives a normal-incidence density of 0.66 for SiO$_2$, whereas the films of Ref.~\cite{Jia2025} have the index of nearly dense silica. The point-particle lattice therefore exaggerates shadowing of grazing arrivals, and absolute densities are reliable only for collimated vapour, the regime used for the twin. Because the angular response is the least certain part of the chain, Section~\ref{sec:robust} repeats the co-design with the measured low-vacuum trend in place of the model.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig3_validation.png}
+\caption{Comparison with oblique-angle experiments not used in calibration. (a) SiO$_2$ density relative to normal incidence versus vapour angle: low-vacuum experiment \cite{Jia2025} (squares), KMC with collimated vapour (circles) and with the gas-scattered fraction predicted from the reported pressure and throw distance (triangles; three seeds). (b) Density at the most oblique angle: high-vacuum SiO$_2$ (band: $n=1.05$--1.08 \cite{Xi2007,Xi2006}) and HfO$_2$ \cite{Tokas2015}. (c) Gas-scattered fraction versus pressure for two throw distances; the twin assumes the collimated, high-vacuum regime (grey).}
+\label{fig:valid}
+\end{figure}
+
+\subsection{Process digital twin}
+Twin predictions of density on the 30 held-out runs have RMS errors of 0.016 (95\% bootstrap interval 0.012--0.020; SiO$_2$) and 0.018 (0.013--0.024; HfO$_2$) over a density range of 0.69--1.00 (Fig.~\ref{fig:twin}b). The roughness-source parameter is predicted less well: RMS error in $\log\Omega$ is 0.23 and 0.32. Active learning reached a density RMS of 0.022 with 36 instead of 44 KMC runs for SiO$_2$ and 44 instead of 60 for HfO$_2$ (Fig.~\ref{fig:twin}a); the gain is real but modest. The raw Gaussian-process intervals are miscalibrated: at nominal 0.90 they cover 0.898 (SiO$_2$) and 0.872 (HfO$_2$), with larger deviations at other levels. After split-conformal calibration, coverage is 0.930 and 0.942 (Fig.~\ref{fig:twin}c), as expected for finite-sample conformal intervals.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_twin.png}
+\caption{Process twin. (a) Held-out density error versus number of KMC runs for random and uncertainty-driven selection (mean $\pm$ s.d.\ over 16 repeats). (b) Twin versus KMC on 30 held-out runs (95\% intervals). (c) Observed versus nominal coverage of raw and split-conformal intervals (30 random splits).}
+\label{fig:twin}
+\end{figure}
+
+Global sensitivity analysis (Fig.~\ref{fig:sobol}) shows that vapour angle and ion-to-atom ratio control density. Total indices for SiO$_2$ are 0.69 and 0.32, and for HfO$_2$ 0.74 and 0.28; refitting the twin on 20 bootstrap resamples of its training data gives 95\% intervals of 0.60--0.74 and 0.27--0.44 (SiO$_2$) and 0.68--0.80 and 0.26--0.34 (HfO$_2$), and at most 0.06 for temperature. Ion energy alone matters little (total index $\le0.04$), because densification depends on the energy delivered per deposited atom. Substrate temperature has no measurable effect on density between 27 and \SI{200}{\celsius} (total index $\le0.004$). It does affect the roughness source of SiO$_2$ (total index 0.24). The stop-band shift of a mirror inherits the density pattern (angle 0.73, ion ratio 0.29).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\linewidth]{fig_sensitivity.png}
+\caption{Sobol sensitivity of twin outputs over the whole process domain. Filled discs: first-order index; rings: total index.}
+\label{fig:sobol}
+\end{figure}
+
+The atlas in Fig.~\ref{fig:atlas} maps the consequences at \SI{50}{\celsius}. A mirror designed for dense films shifts its stop band by up to \SI{-136}{nm} when built with oblique vapour and no ions. It stays within \SI{2}{nm} of its design only in a narrow region of high ion dose and near-normal incidence (hatched). Twin uncertainty in the shift reaches 34\,nm in the most porous corner, which is outside the twin's well-sampled region. Film-generated scatter stays below 1\,ppm across the map (Fig.~\ref{fig:atlas}d).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_atlas.png}
+\caption{Process-to-photon atlas at \SI{50}{\celsius} with \SI{300}{eV} ions. (a,b) Twin densities of SiO$_2$ and HfO$_2$. (c) Stop-band shift of a 31-layer mirror designed for dense films; hatched: within $\pm2$\,nm; dashed: twin $1\sigma=1$\,nm. (d) Scatter generated by the films (substrate assumed perfectly smooth). (e) The same design built by three processes.}
+\label{fig:atlas}
+\end{figure}
+
+\subsection{Co-design of stack and recipe}
+Table~\ref{tab:codesign} and Fig.~\ref{fig:codesign} summarise three tasks. Ideal-layer designs built by plain e-beam lose most of their performance (in-band RMS errors of 0.044--0.244). Building them with full ion assistance restores the design but uses the largest ion budgets. Co-design reduces the error below that of the ideal design itself: by a factor of 3.9 for the antireflection coating, 2.2 for the dichroic filter and 2.7 for the mirror, relative to the ideal design with full ion assistance. Relative to the same design built by e-beam, the factors are 4.7, 4.3 and 6.4. The fairer comparison is with a designer who already knows the film indices of the process and optimises thicknesses for them. The best such fixed recipe recovers much of the loss (0.021, 0.107 and 0.0225), yet co-design remains 2.2, 1.9 and 2.6 times better. This remaining gain comes from using porosity as an additional, per-layer index variable. For the antireflection task, the co-designs place porous, low-index SiO$_2$ grown at oblique incidence near the surface, the mechanism behind graded-index antireflection coatings made by oblique-angle deposition \cite{Xi2007}.
+
+\begin{table}[t]
+\centering\small
+\caption{Co-design results: in-band RMS reflectance error (twin / direct KMC re-evaluation), ion budget $D$ and wall-clock time on 2 CPU cores. Robust: 90th percentile under twin uncertainty.}
+\label{tab:codesign}
+\begin{tabular}{llcccc}
+\toprule
+Task & Method & $E_{\mathrm{rms}}$ (twin / KMC) & $D$ & time (s) & robust $E_{90}$\\
+\midrule
+Broadband AR & ideal design, e-beam & 0.044 / 0.046 & 0 & 5.7 & 0.119\\
+ & ideal design, full IAD & 0.037 / -- & 147 & 5.7 & --\\
+ & best fixed recipe (IAD 60\,eV) & 0.021 / -- & 57 & 6.1 & --\\
+ & co-design, gradient & \textbf{0.0095} / 0.0098 & 32 & 17.9 & 0.087\\
+ & co-design, MeanFlow & 0.023 / 0.024 & 76 & 5.2 & 0.119\\
+ & co-design, MeanFlow robust & 0.033 / 0.035 & 82 & 17.4 & 0.101\\
+\midrule
+Long-pass dichroic & ideal design, e-beam & 0.244 / 0.227 & 0 & 4.7 & 0.375\\
+ & ideal design, full IAD & 0.124 / -- & 162 & 4.7 & --\\
+ & best fixed recipe (IAD 120\,eV) & 0.107 / -- & 173 & 5.0 & --\\
+ & co-design, gradient & \textbf{0.057} / 0.053 & 103 & 20.3 & 0.062\\
+ & co-design, MeanFlow & 0.070 / 0.066 & 63 & 2.5 & 0.082\\
+ & co-design, MeanFlow robust & 0.069 / 0.067 & 69 & 18.1 & 0.076\\
+\midrule
+Mirror 1000--1100\,nm & ideal design, e-beam & 0.052 / 0.043 & 0 & 3.7 & 0.432\\
+ & ideal design, full IAD & 0.022 / -- & 237 & 3.7 & --\\
+ & best fixed recipe (IAD 120\,eV) & 0.0225 / -- & 237 & 5.0 & --\\
+ & co-design, gradient & 0.0087 / 0.0078 & 98 & 17.1 & 0.0097\\
+ & co-design, MeanFlow & \textbf{0.0082} / 0.0071 & 102 & 2.2 & 0.0090\\
+ & co-design, MeanFlow robust & 0.0083 / 0.0077 & 103 & 17.7 & 0.0091\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_codesign.png}
+\caption{Generative co-design. (a--c) Spectra of ideal-layer designs as designed, built by e-beam and built with full IAD, and of co-designs. (d--f) Generated stack and recipe: colour = material, shade = twin density, pin height = ion dose, strokes = oblique vapour. (g--i) Error versus ion budget for one-step samples, refined designs and baselines.}
+\label{fig:codesign}
+\end{figure}
+
+The MeanFlow generator returns 1024 complete designs in 0.03--0.06\,s. Its raw samples are, on median, only modestly better than random designs, and slightly worse for the dichroic task: 0.30 versus 0.38 (AR), 0.54 versus 0.52 (dichroic) and 0.51 versus 0.67 (mirror). The best of them, however, are useful starting points. After 60 guided steps, the generator pipeline matches gradient co-design for the mirror (0.0082 versus 0.0087) in 2.2 instead of 17.1\,s. It is three to eight times faster but less accurate for the AR (0.023 versus 0.0095) and dichroic tasks (0.070 versus 0.057). The 20-step flow-matching variant gave better raw samples, at about ten times the sampling time (Fig.~\ref{fig:speed}a,b).
+
+Direct KMC re-evaluation confirms the twin-based results: errors changed by at most 13\% for the co-designs and 19\% for the e-beam baselines, and the ranking of methods was unchanged (Table~\ref{tab:codesign}). Designs that exploit porosity are sensitive to the density uncertainty of the twin. For the AR task, the 90th-percentile error under conformal-scale perturbations is several times the nominal error. Conformal-robust guidance lowered this tail from 0.119 to 0.101 (AR) and from 0.082 to 0.076 (dichroic), at the cost of nominal accuracy for the AR task, and had no effect for the mirror (Fig.~\ref{fig:speed}c).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_speed_robust.png}
+\caption{(a) Error versus wall-clock time after refinement. (b) Distribution of errors of 1024 one-step samples versus random designs. (c) Errors under twin uncertainty for nominal and conformal-robust guidance; bars: 90th percentile.}
+\label{fig:speed}
+\end{figure}
+
+\subsection{Seed statistics, angle-model robustness and moisture}\label{sec:robust}
+The single-run results above were repeated with five independent seeds for each method (64 starts each), under two density models, and with water in the voids (Fig.~\ref{fig:robust}). Model A is the KMC twin. Model B uses the twin's normal-incidence density multiplied by the measured low-vacuum angular trend \cite{Jia2025} (relative density 1, 0.958 and 0.936 at 0, 25 and \SI{45}{\degree}), a conservative alternative that gives oblique layers much less porosity. Water filling was modelled with a three-phase Bruggeman medium (dense material, water with $n=1.333$, vacuum), with a fraction $w$ of the void volume filled.
+
+\emph{Seeds.} In model A, co-design beat the best fixed recipe on every seed for every task. Errors (mean $\pm$ s.d.) were $0.0096\pm0.0023$ versus $0.023\pm0.007$ (AR), $0.065\pm0.007$ versus $0.113\pm0.011$ (dichroic) and $0.012\pm0.003$ versus $0.0225\pm0.0002$ (mirror); the geometric-mean gains are 2.4, 1.7 and 2.0. The fixed-recipe baseline itself varies by a factor of two between seeds for the AR task, which shows that multi-start optimisation of a 13-layer stack is not converged at this budget and single-run comparisons can mislead. MeanFlow with guidance gave $0.025\pm0.011$, $0.076\pm0.008$ and $0.0090\pm0.0009$: for the mirror it is both the most accurate and the most consistent method.
+
+\emph{Angle model.} In model B the gains shrink to 1.4 (AR; seed range 0.90--2.3, with two of five seeds slightly worse than the baseline), 1.3 (dichroic) and 1.5 (mirror). Co-design therefore remains useful with the weaker, measured angular response, but its size depends on how porous oblique layers really are in a given chamber.
+
+\emph{Moisture.} Dry-optimised co-designs are fragile. With voids fully water-filled, their mean error rises from 0.011 to 0.038 (AR), 0.061 to 0.16 (dichroic) and 0.0105 to 0.024 (mirror), equal to or worse than the fixed recipe, which is dense and barely changes. Optimising instead for the mean square error over $w=0,0.5,1$ restores part of the advantage: the worst-case errors are 0.017 versus 0.029 for the equally robust fixed recipe (AR, 1.7-fold), 0.019 versus 0.023 (mirror, 1.2-fold), and 0.104 versus 0.105 (dichroic, no gain). Porosity is thus a design freedom only if the design is made robust to moisture or the porous layers are sealed, consistent with the known moisture shift of evaporated films \cite{Jensen2002}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig8_robustness.png}
+\caption{Robustness. (a) Dry in-band errors of five independent seeds for the best fixed recipe, co-design and MeanFlow with guidance, with the KMC twin (A) or the measured low-vacuum angular trend (B). (b) Error ratio of the fixed recipe to co-design per seed. (c) Moisture (model A): each line joins the dry error (open or filled marker) to the worst error over water filling of 0, 50 and 100\% of the voids (triangle), for dry-optimised and humidity-robust designs (two seeds).}
+\label{fig:robust}
+\end{figure}
+
+\section{Discussion}
+The central result is quantitative: with process and optics coupled, the difference between an ideal-layer design and the coating a process actually produces is large and predictable. Much of it is already recovered by designing with the process's own film indices, a standard practice; co-design adds a further 1.7--2.4-fold improvement by varying the recipe from layer to layer. That gain is smaller (1.3--1.5) if oblique layers are as dense as the low-vacuum measurements suggest, and it survives moisture only when the design is made humidity-robust, so the conclusion is conditional on chamber collimation and on sealing or robust design. The improvement comes from physics: porosity changes the index continuously, so a process variable becomes an optical design variable. This is the same physics that produces graded-index coatings by oblique-angle deposition \cite{Xi2007}. The sensitivity analysis gives a practical message for process engineers. In the domain studied, angle and energy delivered per atom matter far more than ion energy itself or moderate substrate heating.
+
+The AI components should be judged by what they deliver. The Gaussian-process twin is accurate and cheap. Conformal calibration is necessary: it showed that the raw HfO$_2$ variances were too small by a factor of about five. The one-step generator is fast, but its unrefined samples are still far from optimal. With only 12\,000 amortised pairs it is mainly a fast initialiser; it replaces optimisation only for the mirror, where over five seeds it is the best and most consistent method. This agrees with the large data sets used by successful inverse-design generators \cite{Ma2024OptoGPT}. Our failure with random-design training data suggests that, at small data scale, learning from optimised solutions works better than learning from random forward simulations.
+
+\section{Limitations}
+We state the following limitations explicitly.
+\begin{enumerate}
+\item \textbf{Growth model.} The simple-cubic, one-formula-unit-per-site lattice has no stoichiometry, amorphous network or bond angles. At \SI{250}{\celsius} the SiO$_2$ model forms mounds ($\sigma\approx3$\,nm) that real amorphous silica does not, and its growth-model fit is poor there (rms log error 1.2). Transient mobility and the ion model are phenomenological; agreement of the densification threshold with the reported range is a consistency check, not a validation of the mechanism.
+\item \textbf{Calibration.} The SiO$_2$ model is fixed by two literature density ranges and checked against one more; HfO$_2$ kinetics are scaled from SiO$_2$ by melting points and are not calibrated. The HfO$_2$ reference indices are those of a room-temperature e-beam film \cite{Franta2015}, not of bulk material, so densities near 1 correspond to that film and absolute HfO$_2$ indices are likely underestimated.
+\item \textbf{Optics.} The Bruggeman model assumes isotropic spherical voids and ignores the birefringence of tilted columnar films and absorption by defects. Water uptake was tested only as a sensitivity study with uniform void filling; real uptake depends on pore size and humidity. Scattering is first order and uses s-polarised fields outside the plane of incidence. The roughness model is linear, has a fixed exponent $n=3$ (median rms-log fit error 0.73--0.82 across the twin data) and is extrapolated from 20--35\,nm KMC boxes to optical spatial frequencies.
+\item \textbf{Angular response.} Against experiments, the KMC is accurate for collimated vapour but underestimates absolute density when much of the vapour is gas-scattered (0.66 instead of about 1 at normal incidence), indicating exaggerated shadowing of grazing arrivals by the point-particle lattice. The twin and all designs therefore apply to high-vacuum chambers; the co-design gain is 1.3--1.5 rather than 1.7--2.4 with the measured low-vacuum trend.
+\item \textbf{Twin domain.} The twin covers 27--\SI{200}{\celsius}, 100--500\,eV and angles up to \SI{45}{\degree}, with one KMC seed per point; conclusions about temperature apply only within this range.
+\item \textbf{Co-design scope.} Material order is fixed (13 alternating layers), scatter is not part of the design objective, and the substrate temperature is fixed. Three targets do not establish generality.
+\item \textbf{Generator.} It was trained on 12\,000 amortised pairs on CPU and was not tuned; a tabular foundation-model surrogate (TabPFN \cite{Hollmann2025}) was planned but could not be tested in our computing environment.
+\item \textbf{Process feasibility.} Changing vapour angle and ion dose from layer to layer needs a tilting substrate stage and a controllable ion source; switching transients and the moisture uptake of porous oblique-angle layers after venting, which can shift their index substantially, are not modelled.
+\item \textbf{No experiments.} All results are computational. Experimental verification of the co-designed recipes is the essential next step.
+\end{enumerate}
+
+\section{Conclusions}
+A calibrated, verified and differentiable process-to-photon chain links deposition conditions to the spectra and scatter of optical coatings. Gaussian-process twins with conformal error bars make it fast enough for design. The model's angular response agrees with high-vacuum oblique-angle data and, with predicted gas scattering, with the trend of a low-vacuum study. Co-designing each layer's recipe with the stack reduced in-band errors 4.3--6.4-fold relative to ideal-layer designs built by evaporation and 1.7--2.4-fold (five seeds) relative to the best process-aware fixed recipe, or 1.3--1.5-fold with the measured angular trend; with water in the voids only humidity-robust co-designs keep an advantage. A one-step MeanFlow generator proposes complete stack-and-recipe designs in milliseconds and is the best method for the mirror; making it competitive on broadband tasks, adding scatter to the objective and testing the recipes experimentally are the next steps.
+
+\section*{Data and code availability}
+All code (C, Python/JAX), data and scripts that reproduce every figure and table will be made available at [repository to be added] upon publication.
+
+\section*{Author contributions and competing interests}
+[To be added.]
+
+\begin{thebibliography}{99}\small
+\bibitem{Macleod2018} H.~A. Macleod, \emph{Thin-Film Optical Filters}, 5th ed. (CRC Press, 2018).
+\bibitem{Ma2024OptoGPT} T.~Ma, H.~Wang, L.~J. Guo, ``OptoGPT: a foundation model for inverse design in optical multilayer thin film structures,'' Opto-Electron. Adv. \textbf{7}, 240062 (2024).
+\bibitem{Schaible2026OptoLlama} Schaible \emph{et al.}, ``Inverse design of optical multilayer thin films using robust masked diffusion models,'' arXiv:2604.01106 (2026).
+\bibitem{Wang2026PRISM} Wang \emph{et al.}, ``PRISM: position-encoded regressive inverse spectral model,'' ICML (2026), arXiv:2605.26502.
+\bibitem{IrisFlow2026} ``Flexible inverse design of optical multilayer coatings using discrete-continuous flow matching,'' arXiv:2607.08392 (2026).
+\bibitem{Ma2024Review} T.~Ma, M.~Ma, L.~J. Guo, ``Optical multilayer thin film structure inverse design: from optimization to deep learning,'' arXiv:2409.17199 (2024).
+\bibitem{Movchan1969} B.~A. Movchan, A.~V. Demchishin, ``Study of the structure and properties of thick vacuum condensates of nickel, titanium, tungsten, aluminium oxide and zirconium dioxide,'' Phys. Met. Metallogr. \textbf{28}, 83 (1969).
+\bibitem{Muller1985} K.-H. M\"uller, ``Dependence of thin-film microstructure on deposition rate by means of a computer simulation,'' J. Appl. Phys. \textbf{58}, 2573 (1985).
+\bibitem{Muller1987} K.-H. M\"uller, ``Ion-beam-induced epitaxial vapor-phase growth: a molecular-dynamics study,'' Phys. Rev. B \textbf{35}, 7906 (1987).
+\bibitem{Glocker1995} D.~A. Glocker, S.~I. Shah (eds.), \emph{Handbook of Thin Film Process Technology} (IOP Publishing, 1995), chapter on silicon dioxide coatings.
+\bibitem{Stearns1998} D.~G. Stearns, D.~P. Gaines, D.~W. Sweeney, E.~M. Gullikson, ``Nonspecular x-ray scattering in a multilayer-coated imaging system,'' J. Appl. Phys. \textbf{84}, 1003 (1998).
+\bibitem{Spiller1993} E.~Spiller, D.~Stearns, M.~Krumrey, ``Multilayer x-ray mirrors: interfacial roughness, scattering, and image quality,'' J. Appl. Phys. \textbf{74}, 107 (1993).
+\bibitem{Amra1994} C.~Amra, ``Light scattering from multilayer optics. I. Tools of investigation,'' J. Opt. Soc. Am. A \textbf{11}, 197 (1994).
+\bibitem{Lefevre2001} A.~Lef\`evre, L.~J. Lewis, L.~Martinu, M.~R. Wertheimer, ``Structural properties of silicon dioxide thin films densified by medium-energy particles,'' Phys. Rev. B \textbf{64}, 115429 (2001).
+\bibitem{Kimari2026} Kimari, Djurabekova, Sarakinos, ``A self-evolving machine-learning-based kinetic Monte Carlo method for modelling thin-film growth,'' arXiv:2605.31144 (2026).
+\bibitem{RLKMC2026} ``Closed-loop reinforcement learning and kinetic Monte Carlo for MOCVD growth of GaAs,'' arXiv:2611.01646 (2026).
+\bibitem{Seo2026Adjoint} Seo \emph{et al.}, ``Physics-guided and fabrication-aware inverse design of photonic devices using diffusion models,'' ACS Photonics (2026), arXiv:2504.17077.
+\bibitem{Geng2025MeanFlow} Z.~Geng, M.~Deng, X.~Bai, J.~Z. Kolter, K.~He, ``Mean flows for one-step generative modeling,'' NeurIPS 38 (2025), arXiv:2505.13447.
+\bibitem{Bortz1975} A.~B. Bortz, M.~H. Kalos, J.~L. Lebowitz, ``A new algorithm for Monte Carlo simulation of Ising spin systems,'' J. Comput. Phys. \textbf{17}, 10 (1975).
+\bibitem{Bohdansky1984} J.~Bohdansky, ``A universal relation for the sputtering yield of monatomic solids at normal ion incidence,'' Nucl. Instrum. Methods B \textbf{2}, 587 (1984).
+\bibitem{Kinchin1955} G.~H. Kinchin, R.~S. Pease, ``The displacement of atoms in solids by radiation,'' Rep. Prog. Phys. \textbf{18}, 1 (1955).
+\bibitem{Venables1984} J.~A. Venables, G.~D.~T. Spiller, M.~Hanb\"ucken, ``Nucleation and growth of thin films,'' Rep. Prog. Phys. \textbf{47}, 399 (1984).
+\bibitem{Amar1995} J.~G. Amar, F.~Family, ``Critical cluster size: island morphology and size distribution in submonolayer epitaxial growth,'' Phys. Rev. Lett. \textbf{74}, 2066 (1995).
+\bibitem{Bruggeman1935} D.~A.~G. Bruggeman, ``Berechnung verschiedener physikalischer Konstanten von heterogenen Substanzen,'' Ann. Phys. \textbf{416}, 636 (1935).
+\bibitem{Polyanskiy2024} M.~N. Polyanskiy, ``Refractiveindex.info database of optical constants,'' Sci. Data \textbf{11}, 94 (2024).
+\bibitem{Malitson1965} I.~H. Malitson, ``Interspecimen comparison of the refractive index of fused silica,'' J. Opt. Soc. Am. \textbf{55}, 1205 (1965).
+\bibitem{Franta2015} D.~Franta, D.~Ne\v{c}as, I.~Ohl\'idal, ``Universal dispersion model for characterization of optical thin films over wide spectral range: application to hafnia,'' Appl. Opt. \textbf{54}, 9108 (2015).
+\bibitem{Byrnes2016} S.~J. Byrnes, ``Multilayer optical calculations,'' arXiv:1603.02720 (2016).
+\bibitem{Nevot1980} L.~N\'evot, P.~Croce, ``Caract\'erisation des surfaces par r\'eflexion rasante de rayons X,'' Rev. Phys. Appl. \textbf{15}, 761 (1980).
+\bibitem{Rasmussen2006} C.~E. Rasmussen, C.~K.~I. Williams, \emph{Gaussian Processes for Machine Learning} (MIT Press, 2006).
+\bibitem{Vovk2005} V.~Vovk, A.~Gammerman, G.~Shafer, \emph{Algorithmic Learning in a Random World} (Springer, 2005).
+\bibitem{Lei2018} J.~Lei, M.~G'Sell, A.~Rinaldo, R.~J. Tibshirani, L.~Wasserman, ``Distribution-free predictive inference for regression,'' J. Am. Stat. Assoc. \textbf{113}, 1094 (2018).
+\bibitem{Saltelli2010} A.~Saltelli \emph{et al.}, ``Variance based sensitivity analysis of model output. Design and estimator for the total sensitivity index,'' Comput. Phys. Commun. \textbf{181}, 259 (2010).
+\bibitem{Lipman2023} Y.~Lipman, R.~T.~Q. Chen, H.~Ben-Hamu, M.~Nickel, M.~Le, ``Flow matching for generative modeling,'' ICLR (2023).
+\bibitem{Davies1954} H.~Davies, ``The reflection of electromagnetic waves from a rough surface,'' Proc. IEE \textbf{101}, 209 (1954).
+\bibitem{Xi2007} J.-Q. Xi \emph{et al.}, ``Optical thin-film materials with low refractive index for broadband elimination of Fresnel reflection,'' Nat. Photonics \textbf{1}, 176 (2007).
+\bibitem{Jia2025} B.~Jia, G.~Chen, S.~Zhou, X.~Ma, Q.~Zhang, Y.~Geng, T.~Xu, D.~Liu, ``Low-refractive-index SiO$_2$ nanocolumnar thin films fabricated by oblique angle deposition,'' Materials \textbf{18}, 2225 (2025).
+\bibitem{Xi2006} J.-Q.~Xi \emph{et al.}, ``Very low-refractive-index optical thin films consisting of an array of SiO$_2$ nanorods,'' Opt. Lett. \textbf{31}, 601 (2006).
+\bibitem{Tokas2015} R.~B.~Tokas \emph{et al.}, ``Characterization of micro-roughness parameters and optical properties of obliquely deposited HfO$_2$ thin films,'' arXiv:1510.07378 (2015).
+\bibitem{Jensen2002} T.~R.~Jensen, J.~Warren, R.~L.~Johnson, ``Ion-assisted deposition of moisture-stable hafnium oxide films for ultraviolet applications,'' Appl. Opt. \textbf{41}, 3205 (2002).
+\bibitem{Hollmann2025} N.~Hollmann \emph{et al.}, ``Accurate predictions on small data with a tabular foundation model,'' Nature \textbf{637}, 319 (2025).
+\end{thebibliography}
+
+\clearpage
+\section*{Supplementary Fig.~S1}
+\begin{center}
+\includegraphics[width=\linewidth]{chain_results.png}
+\end{center}
+\noindent\small Full chain for a 31-layer HfO$_2$/SiO$_2$ quarter-wave mirror at 1064\,nm, each design using the process's own film indices. (a) Reflectance. (b) Loss channels: transmission leakage, total integrated scatter with a 0.2\,nm rms substrate, and scatter generated by the films. (c) Steady-state packing densities (KMC, three seeds).
+\end{document}

@@ -1,0 +1,11 @@
+# Versions used for every result in the manuscript (Python 3.13, CPU only).
+numpy==2.5.3
+scipy==1.18.1
+jax==0.12.1
+jaxlib==0.12.1
+optax==0.2.9
+scikit-learn==1.9.1
+matplotlib==3.11.2
+cmocean==4.0.3
+PyYAML==6.0.3
+tmm==0.2.0

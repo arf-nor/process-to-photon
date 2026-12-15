@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the accompanying article (details will be added after publication)."
+title: "Process-to-photon co-design of optical coatings with a calibrated growth digital twin and one-step generative models"
+type: software
+license: MIT
+authors:
+  - name: "To be announced"
+keywords:
+  - optical coatings
+  - kinetic Monte Carlo
+  - thin-film growth
+  - inverse design
+  - Gaussian process
+  - MeanFlow
