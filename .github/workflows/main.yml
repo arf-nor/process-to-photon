@@ -1,0 +1,151 @@
+# One workflow for the whole repository.
+#
+# 1. unzip  - when a .zip file is uploaded to the top of the repository through the web
+#             interface, extracts it into the repository, deletes the zip and commits.
+# 2. tests  - compiles the C kinetic Monte Carlo code and runs the 23 fast tests.
+# 3. paper  - compiles paper/manuscript.tex and keeps the PDF as a downloadable artifact.
+# 4. calibration - slower KMC calibration test; only when started by hand
+#             (Actions tab -> "main" -> "Run workflow", tick "Run the calibration test").
+#
+# The workflow must live in .github/workflows/main.yml. A workflow cannot write into
+# .github/workflows itself, so a .github folder inside an uploaded zip is ignored.
+
+name: main
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      calibration:
+        description: "Run the calibration test (about 10 minutes)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract uploaded zip
+        id: extract
+        run: |
+          shopt -s nullglob dotglob
+          zips=( *.zip )
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "No zip file at the top of the repository; nothing to extract."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ ${#zips[@]} -gt 1 ]; then
+            echo "::error::More than one zip file found (${zips[*]}). Upload one zip at a time."
+            exit 1
+          fi
+          zip="${zips[0]}"
+          echo "Extracting $zip"
+          tmp="$(mktemp -d)"
+          unzip -q "$zip" -d "$tmp"
+          rm -rf "$tmp/__MACOSX"
+          # a zip that holds a single top-level folder: use that folder's contents
+          entries=( "$tmp"/* )
+          src="$tmp"
+          if [ ${#entries[@]} -eq 1 ] && [ -d "${entries[0]}" ]; then
+            src="${entries[0]}"
+          fi
+          rm -rf "$src/.github" "$src/.git"
+          cp -a "$src"/. .
+          git rm -q --cached "$zip" 2>/dev/null || true
+          rm -f "$zip"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+      - name: Commit extracted files
+        id: commit
+        run: |
+          if [ "${{ steps.extract.outputs.found }}" = "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -q -m "Extract uploaded zip"
+            git push
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  tests:
+    needs: unzip
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.unzip.outputs.sha }}
+      - name: Check for code
+        id: has
+        run: |
+          if [ -f kmc/kmc.c ] && [ -f requirements.txt ]; then echo "code=true" >> "$GITHUB_OUTPUT"; else echo "code=false" >> "$GITHUB_OUTPUT"; echo "No code yet; tests skipped."; fi
+      - uses: actions/setup-python@v5
+        if: steps.has.outputs.code == 'true'
+        with:
+          python-version: "3.13"
+      - name: Install Python dependencies
+        if: steps.has.outputs.code == 'true'
+        run: pip install -r requirements.txt
+      - name: Build KMC (C)
+        if: steps.has.outputs.code == 'true'
+        run: make kmc CFLAGS="-O3"
+      - name: Fast tests (23 checks)
+        if: steps.has.outputs.code == 'true'
+        env:
+          MPLBACKEND: Agg
+          JAX_PLATFORMS: cpu
+        run: make test-fast
+
+  calibration:
+    needs: [unzip, tests]
+    if: github.event_name == 'workflow_dispatch' && inputs.calibration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.unzip.outputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - run: make kmc CFLAGS="-O3"
+      - name: Calibration test
+        env:
+          MPLBACKEND: Agg
+        run: make test-calibration
+
+  paper:
+    needs: unzip
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.unzip.outputs.sha }}
+      - name: Check for manuscript
+        id: has
+        run: |
+          if [ -f paper/manuscript.tex ]; then echo "tex=true" >> "$GITHUB_OUTPUT"; else echo "tex=false" >> "$GITHUB_OUTPUT"; echo "No manuscript yet; skipped."; fi
+      - name: Compile manuscript
+        if: steps.has.outputs.tex == 'true'
+        uses: xu-cheng/latex-action@v3
+        with:
+          root_file: manuscript.tex
+          working_directory: paper
+      - uses: actions/upload-artifact@v4
+        if: steps.has.outputs.tex == 'true'
+        with:
+          name: manuscript-pdf
+          path: paper/manuscript.pdf
